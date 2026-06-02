@@ -1,0 +1,782 @@
+<p align="center">
+  <h1 align="center">🎯 Targeted Calling — Real-Time Financial Product Recommendation Engine</h1>
+  <p align="center">
+    <strong>An end-to-end streaming platform that identifies, qualifies, and engages banking customers for financial products using Online GMM, Pathway, and AI-powered calling</strong>
+  </p>
+  <p align="center">
+    <em>Pathway · Online GMM · NATS JetStream · Redis · VAPI · GPT-4 · React</em>
+  </p>
+</p>
+
+---
+
+## Table of Contents
+
+- [Overview](#-overview)
+- [System Architecture](#-system-architecture)
+- [ML Model — Online Gaussian Mixture Model](#-ml-model--online-gaussian-mixture-model)
+- [Pipeline Nodes (Deep Dive)](#-pipeline-nodes-deep-dive)
+- [Data Flow](#-data-flow)
+- [Feature Engineering](#-feature-engineering)
+- [Business Rules Engine](#-business-rules-engine)
+- [AI Integration (VAPI + GPT-4)](#-ai-integration-vapi--gpt-4)
+- [Frontend Dashboard](#-frontend-dashboard)
+- [Quick Start](#-quick-start)
+- [Configuration Reference](#-configuration-reference)
+- [Monitoring & Metrics](#-monitoring--metrics)
+- [Repository Structure](#-repository-structure)
+- [Accuracy & Experiments](#-accuracy--experiments)
+
+---
+
+## 📋 Overview
+
+Targeted Calling is a **real-time streaming data pipeline** that continuously ingests customer transactions, enriches customer profiles, and applies ML-based scoring to identify customers eligible for banking products — then executes automated outreach via AI-powered phone calls.
+
+### Products Targeted
+
+| Product | Description | Volume Threshold | Cooldown Period |
+|---|---|---|---|
+| 🚗 **Car Loan** | Auto financing products | ₹50,000 | 45 days |
+| 🏠 **Home Loan** | Mortgage products | ₹1,00,000 | 90 days |
+| 📈 **Nifty50 SIP** | Index fund investments | ₹25,000 | 30 days |
+| 💰 **ELSS** | Tax-saving equity schemes | ₹40,000 | 60 days |
+
+### Key Capabilities
+
+- **Real-time Customer 360 enrichment** from streaming transaction data
+- **Online GMM-based eligibility prediction** with incremental cluster learning
+- **Automated outreach** via VAPI AI phone calls with GPT-4 generated scripts
+- **Closed-loop feedback** — call outcomes update the GMM model in real time
+- **LLM-powered report generation** — per-customer and per-cluster PDF reports
+- **Production-grade monitoring** with Prometheus + Grafana dashboards
+
+---
+
+## 🏗 System Architecture
+
+```
+                          ┌──────────────────────────────────────────────────────────────────┐
+                          │                    TARGETED CALLING PIPELINE                      │
+                          └──────────────────────────────────────────────────────────────────┘
+
+ ┌─────────────────────┐     transactions.stream     ┌──────────────────────────────┐
+ │ Transaction         │ ─────────────────────────►  │  DATA UPDATER                │
+ │ Publisher            │                             │  (Pathway - Stateful Node)   │
+ │                     │                             │                              │
+ │ Streams CSV txns    │                             │  • Loads customer state from  │
+ │ to NATS at 20 TPS   │                             │    Redis (MASTERFILE)         │
+ └─────────────────────┘                             │  • Joins with streaming txns  │
+                                                     │  • Updates credit score,      │
+ ┌─────────────────────┐     updated.Customer         │    spending, ratios           │
+ │  Redis (db=1)       │ ◄──────────────────────────  │  • Emits enriched profiles   │
+ │                     │                             └──────────┬───────────────────┘
+ │  • masterfile:data  │                                        │
+ │  • loan_offers:data │                                        │ updated.Customer
+ │  • model state      │                                        ▼
+ └─────────────────────┘                             ┌──────────────────────────────┐
+                                                     │  LEAD PUBLISHER              │
+                                                     │  (Pathway - Dispatcher)      │
+                                                     │                              │
+                                                     │  • Applies volume thresholds │
+                                                     │  • Enforces cooldown periods  │
+                                                     │  • Routes to product topics   │
+                                                     └──────────┬───────────────────┘
+                                                                │
+                          ┌─────────────────────────────────────┼──────────────────────┐
+                          │                                     │                      │
+                          ▼                                     ▼                      ▼
+            leads.checkCarLoan                    leads.checkHomeLoan         leads.checkNifty50
+                          │                                                   leads.checkElss
+                          ▼
+             ┌──────────────────────────────┐
+             │  CAR LOAN PREDICTOR          │
+             │  (Pathway - ML Node)        │
+             │                              │
+             │  • Loads Online GMM model    │
+             │  • Scales numerical features  │
+             │  • Encodes categorical feats  │
+             │  • Mahalanobis + log-prob     │
+             │  • Returns cluster, score,    │
+             │    exemplar customer IDs      │
+             │  • Reloads model every 10     │
+             │    predictions               │
+             └──────────┬───────────────────┘
+                        │ leads.callCarLoan
+          ┌─────────────┼─────────────────────────────────┐
+          │             │                                  │
+          ▼             ▼                                  ▼
+┌──────────────┐  ┌──────────────────────────┐   ┌──────────────────────────┐
+│ CALLER NODE  │  │ ORACLE (Ground Truth)     │   │ BACKEND API              │
+│ (VAPI + GPT) │  │ (Pathway)                │   │ (Flask + Socket.IO)      │
+│              │  │                          │   │                          │
+│ • Match loan │  │ • Replicates data-gen    │   │ • REST endpoints         │
+│   offers     │  │   rules for each product │   │ • WebSocket real-time    │
+│ • Generate   │  │ • Classifies:            │   │   updates                │
+│   GPT-4 call │  │   TP/FP/TN/FN           │   │ • Report serving         │
+│   script     │  │ • Logs accuracy,         │   │ • Call log analytics     │
+│ • VAPI phone │  │   precision, recall      │   │ • Individual report gen  │
+│   call       │  └──────────┬───────────────┘   └──────────────────────────┘
+│ • Collect    │             │ feedback.carLoan
+│   transcript │             ▼
+│ • AI analyze │  ┌──────────────────────────┐
+└──────────────┘  │ FEEDBACK NODE            │
+                  │ (Pathway - Online Learn)  │
+                  │                          │
+                  │ • Parses "custID | TYPE"  │
+                  │ • Fetches features from   │
+                  │   MASTERFILE (Redis)       │
+                  │ • Calls model.update()    │
+                  │   - TP → reinforce cluster│
+                  │   - FP → penalize weight  │
+                  │   - FN → buffer for new   │
+                  │     cluster formation      │
+                  │ • Batched saves (every 20) │
+                  │ • Persists to model.json   │
+                  └──────────────────────────┘
+
+                  ┌────────────────────────────────────────────────┐
+                  │              MONITORING LAYER                    │
+                  │  • Prometheus (port 9095)                       │
+                  │  • Grafana (port 3001, auto-provisioned)        │
+                  │  • Alert rules (pipeline + ML specific)         │
+                  └────────────────────────────────────────────────┘
+```
+
+---
+
+## 🧠 ML Model — Online Gaussian Mixture Model
+
+### Model: `onlineGMMv1`
+
+The core prediction engine is a **custom Online Gaussian Mixture Model** (`models/online_GMM_v1.py`) designed for streaming environments. Unlike standard scikit-learn GMMs that require full retraining, this implementation supports:
+
+### 1. Batch Initialization
+
+```python
+model.fit_batch(X_num, X_cat, X_meta)
+# - Fits k_init clusters using sklearn GaussianMixture
+# - Computes per-cluster categorical probability distributions
+# - Initializes exemplar tracking with customer IDs
+```
+
+### 2. Online Prediction
+
+For each incoming customer, the model computes:
+
+```
+For each cluster k:
+    1. Mahalanobis distance: d_k = (x - μ_k)ᵀ Σ_k⁻¹ (x - μ_k)
+    2. Numerical log-probability: logp_num = logN(x | μ_k, Σ_k)
+    3. Categorical log-probability: logp_cat = Σ log P(cat_i = v_i | k)
+    4. Combined score: S_k = logp_num + logp_cat
+
+Best cluster: k* = argmax S_k
+Eligible: d_k* < χ²(1-α, d)    [Chi-squared threshold at significance level α]
+```
+
+### 3. Incremental Learning (Per-Feedback Update)
+
+| Feedback | Action | Mechanism |
+|---|---|---|
+| **TP** (True Positive) | Reinforce cluster | `μ ← (1-ω)μ + ωx`, `Σ ← (1-ω)Σ + ωresresᵀ`, update categorical probs, LRU exemplar update |
+| **FP** (False Positive) | Penalize cluster | `w_k *= (1-δ)` where δ is a negative learning rate |
+| **FN** (False Negative) | Learn from missed opportunity | Buffer false negatives; when buffer reaches size N, fit new sub-clusters via BIC-optimal GMM |
+| **TN** (True Negative) | No action | Confirms rejection |
+
+### 4. Cluster Lifecycle Management
+
+| Operation | Trigger | Mechanism |
+|---|---|---|
+| **Pruning** | Idle iterations > 500 OR weight < 5×10⁻⁸ | Remove underperforming clusters |
+| **Merging** | Bhattacharyya distance < 0.6 | Combine overlapping clusters (weighted mean + covariance fusion) |
+| **Spawning** | FN buffer reaches 50 samples | Fit 1–3 new clusters using BIC, inject into model with scaled weights |
+
+### 5. Exemplar Tracking
+
+Each cluster maintains an **LRU cache of up to 6 representative customer IDs**, enabling:
+- Explainability ("this customer is similar to these past customers who bought a car loan")
+- Cluster-level report generation
+- Frontend visualization
+
+### Hyperparameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `learning_rate (ω)` | 0.02 | Positive reinforcement strength |
+| `neg_learning_rate (δ)` | 0.00005 | False positive penalization strength |
+| `significance_level` | 1×10⁻⁶ | Chi-squared threshold for eligibility |
+| `max_idle_iterations` | 500 | Cluster pruning after N idle steps |
+| `fn_buffer_size` | 50 | FN samples before spawning new clusters |
+| `merge_dist_threshold` | 0.6 | Bhattacharyya distance for merge triggering |
+| `weight_prune_threshold` | 5×10⁻⁸ | Minimum cluster weight before pruning |
+| `max_exemplars` | 6 | LRU exemplar cache size per cluster |
+
+---
+
+## ⚙ Pipeline Nodes (Deep Dive)
+
+### 1. Transaction Publisher (`transactionPublisher/`)
+
+Streams chronologically sorted transactions from CSV to NATS at a configurable rate (default: 20 TPS). Each transaction includes:
+
+```python
+class TxnSchema(pw.Schema):
+    customer_id: str
+    txn_datetime: datetime
+    txn_amount: float          # Positive = credit, Negative = debit
+    txn_type: str
+    balance_after_txn: float
+    bounced_flag: bool
+    txn_category: str          # Fuel, Transport, Investment, Shopping, Utilities, Misc
+```
+
+### 2. Data Updater — Customer 360 Enrichment (`dataUpdater/`)
+
+The **stateful enrichment node** is the most complex pipeline component. It:
+
+1. **Loads** the master customer dataset (12,500 customers) from Redis into a Pathway static table
+2. **Subscribes** to `transactions.stream` via NATS
+3. **Aggregates** transactions per customer (count, sum, category-level spend, bounced count)
+4. **Joins** (INNER) aggregated transaction stats with the master customer table
+5. **Recalculates** dynamic features using an exponential decay model:
+
+```python
+# Decay-based rolling update
+decay = 0.98 ** num_new_txns
+
+balance = balance * decay + total_amount_change
+credit_score += successful_debits_count * 0.5 - bounced_count * 5.0
+credit_score = clamp(credit_score, 300, 900)
+savings_rate = balance / (yearly_income / 12)
+txn_intensity = txn_count / (yearly_income / 100000)
+```
+
+6. **Publishes** updated customer profiles to `updated.Customer` NATS topic
+7. **Exposes** Prometheus metrics (transaction volume, match rate, bounced events, high-value transactions, enrichment latency, memory usage)
+
+### 3. Lead Publisher — Business Rules Dispatcher (`leadPublisher/`)
+
+Applies **product-specific business rules** to the enriched customer stream and dispatches qualified leads:
+
+```python
+# Example: Car Loan qualification
+qualified = (
+    volume_since_last_stream > 50000 AND
+    opted_car_loan == 0 AND                    # Haven't already opted
+    (last_reach_out == "never" OR              # Never contacted before
+     days_since_last_reach_out > 45)           # Cooldown elapsed
+)
+```
+
+**Output Topics**: `leads.checkCarLoan`, `leads.checkHomeLoan`, `leads.checkNifty50`, `leads.checkElss`
+
+### 4. Car Loan Predictor (`carLoanPredictor/run_predictor.py`)
+
+Runs **Online GMM inference** on each qualified lead:
+
+1. Reads from `leads.checkCarLoan`
+2. Extracts numerical + categorical features per product config
+3. Applies StandardScaler → OrdinalEncoder
+4. Calls `model.predict_score(x_num, x_cat)`
+5. Outputs `{customer_id, predicted_eligible, cluster_id, confidence_score, similar_customers}`
+6. **Hot-reloads** the model from disk every 10 predictions to pick up feedback updates
+
+### 5. Oracle — Ground Truth Simulator (`oracle/`)
+
+A **rules-based predictor** that replicates the exact data generation logic to produce ground-truth labels. For each product:
+
+```python
+# Car Loan Oracle Rules
+score = 0
+score += 2 if income > 900K
+score += 3 if credit_score > 720
+score += 3 if transport_spend > 3000
+score -= 5 if has_existing_auto_loan
+score -= 2 if dti_ratio > 0.45
+prob = sigmoid(score)
+bought = prob > 0.5
+```
+
+**Classifies** each prediction as TP/FP/TN/FN and logs running accuracy, precision, recall metrics.
+
+### 6. Feedback Node (`carLoanFeedback/`)
+
+Receives feedback classifications and performs **batched GMM model updates**:
+
+1. Parses `"custID | TP/FP/TN/FN"` format
+2. Fetches customer features from Redis MASTERFILE
+3. Preprocesses features (scale + encode)
+4. Calls `model.update(x_num, x_cat, bought, result, meta=customer_id)`
+5. Batch-saves model to `Persistence/model_car.json` every 20 feedbacks or 30 seconds
+6. Tracks TP/FP/TN/FN counts, update latency, save timing
+
+### 7. Caller Node — VAPI Integration (`carLoanPredictor/caller_node.py`)
+
+Automated customer outreach:
+
+1. **Filters** positive predictions (`predicted_eligible == True`)
+2. **Fetches** customer data from Redis + matches loan offers
+3. **Generates** dynamic call scripts using GPT-4
+4. **Creates** VAPI assistant with Deepgram TTS (Asteria voice)
+5. **Initiates** phone call and polls for completion
+6. **Extracts** call transcript and saves to JSON
+7. Processes calls **sequentially** (one at a time, 5-second cooldown)
+
+### 8. Report Generator (`report_gen/`)
+
+LLM-powered financial product recommendation reports:
+
+1. **Pre-screens** customer against loan scheme eligibility rules (DTI, credit score, income, bounced txns)
+2. **Builds** GPT-4 prompt with customer profile, neighbor profiles, and passing schemes
+3. **Extracts** structured JSON decision from LLM response
+4. **Generates** PDF report with customer data, neighbor comparison, LLM reasoning, and audit trail
+5. **Publishes** decision summary to NATS
+
+### 9. Backend API (`Backend/`)
+
+Flask REST API with WebSocket support:
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/api/health` | GET | Health check |
+| `/api/reports` | GET | List cluster reports (with optional category filter) |
+| `/api/reports/<id>` | GET | Get report with users and cluster insights |
+| `/api/call-logs` | GET | Get AI-processed call logs |
+| `/api/stats` | GET | Overall statistics |
+| `/api/generate-individual-report/<cid>` | POST | Generate individual customer report (triggers GPT-4) |
+| `/api/notify-update` | POST | NATS consumer → WebSocket broadcast |
+
+### 10. React Dashboard (`Frontend/`)
+
+Professional bank employee dashboard built with:
+
+- **React 18** + **TypeScript** + **Vite**
+- **Recharts** for data visualization
+- **Radix UI** for accessible component primitives
+- **React Router** for navigation
+- **Socket.IO Client** for real-time updates
+- **react-pdf** for in-browser PDF viewing
+
+**Pages**: Home (overview stats), Reports (cluster-level, filterable by product), Call Logs (AI-analyzed transcripts with willingness scoring), Model Stats (GMM cluster evolution)
+
+---
+
+## 📊 Data Flow
+
+### Phase 1: Initialization
+
+```
+generate_dataset.py → 12,500 customers (8 archetypes) + 4 months of transactions
+        ↓
+split_data.py → 10,000 training + 2,500 streaming (multi-label stratified)
+        ↓
+create_masterfile.py → Combined MASTERFILE.csv (all 12,500)
+        ↓
+add_streaming_columns.py → Add last_update_timestamp
+        ↓
+sort_transactions.py → Chronologically sort streaming_transactions.csv
+        ↓
+init_car_trainer.py → Train initial GMM on training data → model_car.json
+        ↓
+load_csvs_to_redis.py → Load MASTERFILE + loan_offers to Redis
+```
+
+### Phase 2: Streaming (Continuous)
+
+```
+Transaction Publisher ──[NATS: transactions.stream]──► Data Updater
+                                                            │
+                                                   [Enriched Profiles]
+                                                            │
+                                                            ▼
+                                                    Lead Publisher
+                                                ┌───────┴───────┐
+                                                ▼               ▼
+                                         GMM Predictor     (Other Products)
+                                                │
+                                          [Predictions]
+                                           ┌────┴────┐
+                                           ▼         ▼
+                                     Oracle      Caller Node
+                                        │              │
+                                  [Feedback]     [Transcripts]
+                                        │
+                                        ▼
+                                  Feedback Node
+                                        │
+                                  [Model Update]
+                                        │
+                                        ▼
+                                  model_car.json ──► Predictor (hot reload)
+```
+
+---
+
+## 🔬 Feature Engineering
+
+### Numerical Features (Per Product)
+
+Features are configured per product in `pipelineConfigs/pipeline_configs.py`:
+
+| Feature Group | Features | Description |
+|---|---|---|
+| **Demographics** | `age`, `dependents_count` | Customer demographics |
+| **Financial Profile** | `yearly_income`, `account_age_months`, `initial_credit_score` | Static financial attributes |
+| **Loan Profile** | `existing_loans_count`, `existing_loan_monthly_EMI_total`, `total_credit_limit` | Existing financial obligations |
+| **Real-time Metrics** | `final_avg_monthly_balance`, `final_credit_score`, `bounced_txn_count`, `txn_count_last_30d` | Updated from streaming transactions |
+| **Category Spending** | `monthly_fuel_spend`, `monthly_transport_service_spend`, `avg_monthly_investment_debit` | Category-level aggregation |
+| **Derived Ratios** | `dti_ratio`, `savings_rate`, `income_to_limit`, `txn_intensity` | Calculated ratios |
+| **Interaction Features** | `age_x_dependents`, `score_x_log_income` | Feature interactions |
+
+### Categorical Features
+
+| Feature | Encoding | Cardinality |
+|---|---|---|
+| `gender` | Ordinal | 3 |
+| `marital_status` | Ordinal | 4 |
+| `employment_type` | Ordinal | 4 |
+| `occupation` | Ordinal | 8+ |
+| `education_level` | Ordinal | 5 |
+| `city_tier` | Ordinal | 3 |
+| `has_existing_auto_loan` | Ordinal | 2 |
+| `has_existing_investment_account` | Ordinal | 2 |
+
+---
+
+## 📏 Business Rules Engine
+
+The Lead Dispatcher enforces product-specific qualification and anti-fatigue rules:
+
+### Qualification Rules
+
+```python
+# Volume thresholds per product
+THRESHOLDS = {
+    "car_loan":   50_000,
+    "home_loan": 100_000,
+    "nifty50":    25_000,
+    "elss":       40_000,
+}
+
+# Rule: Volume accumulated since last stream must exceed threshold
+# AND customer has not already opted for the product
+# AND cooldown period since last outreach has elapsed
+```
+
+### Cooldown Anti-Fatigue System
+
+| Product | Cooldown | Tracking Field |
+|---|---|---|
+| Car Loan | 45 days | `last_reach_out_car_loan` |
+| Home Loan | 90 days | `last_reach_out_home_loan` |
+| Nifty50 | 30 days | `last_reach_out_nifty50` |
+| ELSS | 60 days | `last_reach_out_elss` |
+
+Uses `"never"` as sentinel value for first-time leads; calculates time difference in seconds for retry eligibility.
+
+---
+
+## 🤖 AI Integration (VAPI + GPT-4)
+
+### Automated Calling Flow
+
+```
+1. Positive Prediction ──► Load customer from Redis
+2. Match top 3 loan offers (credit score + income + purpose scoring)
+3. Generate GPT-4 call script with:
+   - Customer context (name, income, credit score, employment)
+   - Recommended loan options (rates, terms, features)
+   - Conversation guidelines and call objectives
+4. Create VAPI assistant (GPT-4 + Deepgram Asteria voice)
+5. Initiate phone call to customer
+6. Poll for call completion (5-second intervals, 300s timeout)
+7. Extract transcript → Save to call_transcripts.json
+8. Stream feedback to NATS for model updates
+```
+
+### Call Log Analytics (Backend)
+
+Each transcript is analyzed by **GPT-4o-mini** to extract:
+- Customer name, willingness score (0–100)
+- User response classification (HIGH/MEDIUM/LOW)
+- Main discussion points, customer doubts
+- Call outcome (INTERESTED / NOT_INTERESTED / NEEDS_FOLLOWUP / CALLBACK_REQUESTED)
+- Recommended next action
+
+---
+
+## 🖥 Frontend Dashboard
+
+The React dashboard provides a professional bank employee interface with:
+
+| Page | Features |
+|---|---|
+| **Home** | Overview statistics, category-wise report counts, active pipeline status |
+| **Reports** | Cluster-level reports filterable by product (Car Loan, Home Loan, Nifty50, ELSS), expandable with user lists and cluster insights |
+| **Call Logs** | AI-analyzed transcripts with willingness scoring, filter by product type, expandable call detail modals |
+| **Model Stats** | GMM cluster count evolution, weight distribution, component health |
+
+---
+
+## 🚀 Quick Start
+
+### Prerequisites
+
+- Docker & Docker Compose (v2+)
+- Node.js 18+ (for frontend)
+- 8 GB+ RAM recommended
+
+### Full Start (with dataset generation + training)
+
+```bash
+cd Targeted-Calling
+
+# Start everything (builds images, generates dataset, trains model, deploys pipeline)
+./pipeline.sh start
+```
+
+This will:
+1. Build Docker images (no cache)
+2. Start infrastructure (Redis, NATS, Prometheus, Grafana)
+3. Generate synthetic dataset (12,500 customers)
+4. Train initial GMM model
+5. Load MASTERFILE to Redis
+6. Start all pipeline nodes
+
+### Quick Restart (reuse existing model)
+
+```bash
+./pipeline.sh restart
+```
+
+### Start Frontend
+
+```bash
+cd Frontend
+npm install
+npm run dev    # → http://localhost:5173
+```
+
+### Stop
+
+```bash
+./pipeline.sh stop
+```
+
+---
+
+## 📐 Configuration Reference
+
+### Pipeline Configuration (`pipelineConfigs/pipeline_configs.py`)
+
+Each product has its own feature set:
+
+```python
+CAR_LOAN_CONFIG = {
+    "target": "opted_car_loan",
+    "gmm_num_features": [
+        'age', 'dependents_count', 'yearly_income', 'account_age_months',
+        'initial_credit_score', 'existing_loans_count',
+        'existing_loan_monthly_EMI_total', 'total_credit_limit',
+        'initial_credit_utilization_ratio', 'initial_avg_monthly_balance',
+        'initial_savings_rate', 'txn_count_last_30d',
+        'high_value_txn_count_30d', 'bounced_txn_count',
+        'final_avg_monthly_balance', 'monthly_fuel_spend',
+        'monthly_transport_service_spend', 'avg_monthly_investment_debit',
+        'final_credit_score', 'dti_ratio', 'savings_rate',
+        'income_to_limit', 'txn_intensity',
+        'age_x_dependents', 'score_x_log_income'
+    ],
+    "gmm_cat_features": [
+        'gender', 'marital_status', 'employment_type', 'occupation',
+        'education_level', 'city_tier', 'has_existing_auto_loan',
+        'has_existing_investment_account'
+    ],
+}
+```
+
+### Dataset Generation Parameters
+
+| Parameter | Value | Description |
+|---|---|---|
+| `NUM_CUSTOMERS` | 12,500 | Total generated customers |
+| `TRAIN_SIZE` | 10,000 | Training set size |
+| `STREAM_SIZE` | 2,500 | Streaming simulation size |
+| `MONTHS_OF_DATA` | 4 | Transaction history depth |
+| `HIGH_VALUE_TXN_THRESHOLD` | ₹75,000 | High-value transaction marker |
+| Customer archetypes | 8 | Behavioral patterns (see below) |
+
+### Customer Archetypes
+
+| Archetype | Income Range | Investment Pattern | Loan Propensity |
+|---|---|---|---|
+| Urban Tech Couples | High | Investment-focused | Medium |
+| Tier-2 Business Owners | Medium–High | Variable | High |
+| Independent Women Earners | Medium | Stable | Medium |
+| Government Employees | Medium | Conservative | Low |
+| Financially Stressed | Low | Minimal | Very Low |
+| High Net Worth | Very High | Aggressive | High |
+| Stable Renters | Medium | Moderate | Medium |
+| First-Time Professionals | Low–Medium | Emerging | High |
+
+### Streaming Configuration
+
+| Parameter | Value |
+|---|---|
+| Transaction rate (TPS) | 20 (configurable) |
+| Pathway autocommit interval | 100 ms |
+| Model reload interval | Every 10 predictions |
+| Feedback batch size | 20 feedbacks |
+| Auto-save interval | 30 seconds |
+
+---
+
+## 📊 Monitoring & Metrics
+
+### Prometheus Metrics (Port 9095)
+
+All pipeline nodes export metrics via dedicated HTTP endpoints:
+
+| Node | Port | Key Metrics |
+|---|---|---|
+| Data Updater | 8002 | `enrichment_transactions_total`, `enrichment_master_match_total`, `enrichment_bounced_events`, `enrichment_high_value_events`, `enrichment_avg_credit_score` |
+| Car Predictor | 8005 | `ml_car_predictor_predictions_total`, `ml_car_predictor_inference_seconds`, `ml_car_predictor_avg_confidence`, `ml_car_predictor_model_components` |
+| Feedback Node | 8006 | `ml_car_feedback_updates_total`, `ml_car_feedback_tp/fp/tn/fn`, `ml_car_feedback_batch_updates`, `ml_car_feedback_save_seconds`, `ml_car_feedback_buffer_size` |
+
+### Grafana Dashboards (Port 3001)
+
+Auto-provisioned dashboards include:
+- **Pipeline Overview** — transaction throughput, enrichment latency, queue depths
+- **ML Model Health** — cluster count evolution, prediction rate, feedback distribution
+- **System Resources** — memory usage per component, NATS connection status, component uptime
+
+### Alert Rules
+
+Pre-configured Prometheus alerts for:
+- Component downtime (no metrics for > 2 min)
+- Feedback processing errors (> 5 errors in 5 min)
+- Model staleness (no updates for > 30 min)
+- Memory pressure (> 80% of allocated)
+- NATS queue depth anomalies
+
+---
+
+## 📁 Repository Structure
+
+```
+Targeted-Calling/
+├── pipeline.sh                         # Master orchestrator (start/stop/restart/status/logs)
+├── docker-compose.yml                  # Infrastructure services (Redis, NATS, Prometheus, Grafana)
+├── requirements.txt                    # Python dependencies
+├── MASTERFILE.csv                      # Combined customer master data (12,500 rows)
+│
+├── dataUpdater/                        # Customer 360 Enrichment Node
+│   ├── run_detector_publisher.py       #   Main enrichment pipeline (Pathway)
+│   ├── logic.py                        #   Customer profile update logic (decay model)
+│   └── schema.py                       #   Pathway schema (50+ fields)
+│
+├── leadPublisher/                      # Lead Dispatcher Node
+│   ├── run_publisher.py                #   Business rules dispatcher (Pathway)
+│   └── schema.py                       #   Lead schema definition
+│
+├── carLoanPredictor/                   # ML Prediction + Calling Node
+│   ├── run_predictor.py                #   GMM prediction pipeline (Pathway)
+│   ├── caller_node.py                  #   VAPI + GPT-4 automated calling
+│   ├── init_car_trainer.py             #   Initial GMM training script
+│   └── call_transcripts.json           #   Saved call transcripts
+│
+├── carLoanFeedback/                    # Feedback Processing Node
+│   └── run_feedback.py                 #   Batched GMM model updates (Pathway)
+│
+├── oracle/                             # Ground Truth Oracle
+│   └── run_feedback.py                 #   Rules-based TP/FP/TN/FN classifier
+│
+├── transactionPublisher/               # Transaction Streaming
+│   ├── run_publisher.py                #   NATS publisher (Pathway)
+│   ├── streamer.py                     #   CSV-to-stream converter
+│   └── schema.py                       #   Transaction schema
+│
+├── models/                             # ML Model Implementations
+│   └── online_GMM_v1.py                #   Custom Online GMM (219 lines)
+│
+├── datasetGeneration/                  # Synthetic Data Generation
+│   ├── generate_dataset.py             #   Customer + transaction generator (8 archetypes)
+│   ├── split_data.py                   #   Multi-label stratified split
+│   ├── create_masterfile.py            #   Combine train + stream datasets
+│   └── add_streaming_columns.py        #   Add streaming tracking columns
+│
+├── dataManager/                        # Redis Data Management
+│   ├── redis_data_manager.py           #   Redis CRUD operations
+│   └── load_csvs_to_redis.py           #   CSV → Redis loader
+│
+├── persistenceUtils/                   # Model Serialization
+│   └── persistence_utils.py            #   Save/load GMM + scaler + encoder
+│
+├── pipelineConfigs/                    # ML Feature Configurations
+│   └── pipeline_configs.py             #   Per-product feature definitions
+│
+├── modelVisualiser/                    # Visualization
+│   └── model_carVisualiser.py          #   Cluster evolution GIF generator
+│
+├── report_gen/                         # LLM Report Generation
+│   ├── generate_report.py              #   Pathway + GPT-4 report pipeline
+│   ├── gen_ind_report.py               #   Individual customer report generator
+│   ├── llm_gen.py                      #   OpenAI integration utilities
+│   ├── loan_schemes.ndjson             #   Loan scheme definitions
+│   └── output_reports/                 #   Generated PDF reports
+│
+├── monitoring/                         # Observability
+│   ├── metrics.py                      #   Prometheus metric definitions (35K lines)
+│   ├── prometheus.yml                  #   Prometheus scrape configuration
+│   ├── alerts.yml                      #   Pipeline alert rules
+│   └── ml_alerts.yml                   #   ML-specific alert rules
+│
+├── Backend/                            # Flask API Server
+│   ├── app.py                          #   REST API + WebSocket server
+│   ├── database.py                     #   SQLite database management
+│   ├── nats_consumer.py                #   NATS → API bridge
+│   └── sync_cluster_reports.py         #   Report sync from filesystem
+│
+├── Frontend/                           # React Dashboard
+│   ├── src/
+│   │   ├── App.tsx                     #   Main application with routing
+│   │   ├── components/                 #   UI components (Reports, CallLogs, ModelStats, etc.)
+│   │   ├── services/                   #   API service layer
+│   │   └── index.css                   #   Global styles
+│   ├── package.json                    #   Dependencies (React 18, Recharts, Radix UI)
+│   └── vite.config.ts                  #   Vite configuration
+│
+├── accuracyMetrics/                    # Experiment Tracking
+│   ├── experiment1/ ... experiment5/   #   5 experiment iterations
+│
+├── Persistence/                        # Trained Model Artifacts
+│   └── model_car.json                  #   Serialized GMM + scaler + encoder
+│
+├── docker/                             # Docker Configuration
+│   ├── Dockerfile.pipeline             #   Python pipeline image
+│   └── docker-compose-full.yml         #   Full stack deployment
+│
+└── grafana/                            # Grafana Configuration
+    ├── dashboards/                     #   JSON dashboard definitions
+    └── provisioning/                   #   Auto-provisioning configs
+```
+
+---
+
+## 🧪 Accuracy & Experiments
+
+The `accuracyMetrics/` directory contains **5 experiment iterations** tracking model performance across different hyperparameter configurations. The Oracle node logs **running accuracy, precision, and recall** for every prediction, enabling live model evaluation without offline testing.
+
+### Evaluation Methodology
+
+- **Ground truth**: Rules-based oracle (replicates data generation logic)
+- **Metrics tracked**: Accuracy, Precision, Recall (running, per-prediction)
+- **Confusion matrix**: TP, FP, TN, FN counts logged per component
+- **Model introspection**: Cluster count, weight distribution, exemplar customer IDs
+
+---
+
+<p align="center">
+  <em>Built with streaming-first principles for real-time banking intelligence.</em>
+</p>
